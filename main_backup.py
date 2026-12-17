@@ -1,0 +1,530 @@
+
+import time
+import threading
+import re
+import asyncio
+import io
+import sounddevice as sd
+import soundfile as sf
+
+from winrt.windows.media.speechsynthesis import SpeechSynthesizer
+from winrt.windows.storage.streams import DataReader
+
+import ollama
+import pyttsx3
+import sounddevice as sd
+import numpy as np
+
+from pynput import keyboard
+from faster_whisper import WhisperModel
+from openwakeword.model import Model
+
+
+# ==========================================
+# SETTINGS
+# ==========================================
+
+CHUNK_DURATION = 0.1
+SILENCE_LIMIT = 1.2
+MAX_RECORD_SECONDS = 12
+SAMPLE_RATE = 16000
+MIC_DEVICE = 1
+CHUNK_SIZE = 1280
+
+WHISPER_MODEL = "small"
+OLLAMA_MODEL = "qwen2.5:3b"
+
+WAKE_THRESHOLD = 0.15
+
+# ==========================================
+# JARVIS CONTROL
+# ==========================================
+
+stop_speech = threading.Event()
+jarvis_active = threading.Event()
+shutdown = threading.Event()
+
+
+def on_activate():
+    if jarvis_active.is_set():
+        jarvis_active.clear()
+        print("\nJARVIS: Going inactive, sir.")
+    else:
+        jarvis_active.set()
+        print("\nJARVIS: Standby activated. Say Hey Jarvis, sir.")
+
+
+hotkey = keyboard.HotKey(
+    keyboard.HotKey.parse("<ctrl>+<shift>+j"),
+    on_activate
+)
+
+
+def on_press(key):
+    try:
+        if key.char and key.char.lower() == "x":
+            stop_speech.set()
+            print("\nJARVIS: Speech interrupted.")
+    except AttributeError:
+        pass
+
+    hotkey.press(keyboard_listener.canonical(key))
+
+
+def on_release(key):
+    hotkey.release(keyboard_listener.canonical(key))
+
+
+keyboard_listener = keyboard.Listener(
+    on_press=on_press,
+    on_release=on_release
+)
+
+keyboard_listener.start()
+
+
+# ==========================================
+# LOAD AI MODELS
+# ==========================================
+
+print("\nJARVIS: Loading speech recognition...")
+whisper = WhisperModel(
+    WHISPER_MODEL,
+    device="cpu",
+    compute_type="int8"
+)
+
+print("JARVIS: Loading wake-word detector...")
+wake_model = Model(
+    wakeword_models=["hey_jarvis"],
+    inference_framework="onnx"
+)
+
+print("JARVIS: All systems ready, sir.")
+
+
+# ==========================================
+# VOICE OUTPUT
+# ==========================================
+
+async def generate_tamil_audio(text):
+    synthesizer = SpeechSynthesizer()
+
+    tamil_voice = next(
+        voice for voice in SpeechSynthesizer.all_voices
+        if voice.language.lower() == "ta-in"
+    )
+
+    synthesizer.voice = tamil_voice
+
+    stream = await synthesizer.synthesize_text_to_stream_async(str(text))
+
+    reader = DataReader(stream.get_input_stream_at(0))
+    await reader.load_async(stream.size)
+
+    buffer = bytearray(stream.size)
+    reader.read_bytes(buffer)
+
+    audio_bytes = bytes(buffer)
+
+    audio, sample_rate = sf.read(
+        io.BytesIO(audio_bytes),
+        dtype="float32"
+    )
+
+    return audio, sample_rate
+
+
+
+def speak(text):
+    print("\nJARVIS:", text)
+
+    stop_speech.clear()
+    voice_engine = None
+
+    try:
+        # Detect Tamil Unicode characters
+        is_tamil = any("\u0B80" <= char <= "\u0BFF" for char in str(text))
+
+        if is_tamil:
+            print("JARVIS: Using Microsoft Valluvar (Tamil)")
+
+            audio, sample_rate = asyncio.run(
+                generate_tamil_audio(text)
+            )
+
+            sd.play(audio, sample_rate)
+
+            while sd.get_stream() is not None and sd.get_stream().active:
+                if stop_speech.is_set():
+                    sd.stop()
+                    break
+
+                time.sleep(0.05)
+
+            if stop_speech.is_set():
+                sd.stop()
+
+        else:
+            print("JARVIS: Using English voice")
+
+            voice_engine = pyttsx3.init(driverName="sapi5")
+
+            voices = voice_engine.getProperty("voices")
+
+            if len(voices) > 1:
+                voice_engine.setProperty("voice", voices[0].id)
+
+            voice_engine.setProperty("rate", 165)
+            voice_engine.setProperty("volume", 1.0)
+
+            voice_engine.say(str(text))
+            voice_engine.startLoop(False)
+
+            while voice_engine.isBusy():
+                if stop_speech.is_set():
+                    voice_engine.stop()
+                    break
+
+                voice_engine.iterate()
+                time.sleep(0.05)
+
+            voice_engine.endLoop()
+
+    except Exception as error:
+        print("Voice output error:", error)
+
+    finally:
+        if voice_engine is not None:
+            try:
+                voice_engine.stop()
+            except Exception:
+                pass
+
+            del voice_engine
+
+        sd.stop()
+
+
+
+# ==========================================
+# WAKE WORD LISTENER
+# ==========================================
+
+def wait_for_wake_word():
+
+    print("\nJARVIS: Waiting for Hey Jarvis...")
+
+    wake_model.reset()
+    
+
+    with sd.InputStream(
+        samplerate=SAMPLE_RATE,
+        channels=1,
+        dtype="int16",
+        device=MIC_DEVICE,
+        blocksize=CHUNK_SIZE
+    ) as stream:
+
+        while jarvis_active.is_set() and not shutdown.is_set():
+
+            audio, overflowed = stream.read(CHUNK_SIZE)
+
+            if overflowed:
+                continue
+
+            audio = np.squeeze(audio)
+
+            predictions = wake_model.predict(audio)
+            print("Raw predictions:", predictions)
+
+            score = predictions.get("hey_jarvis", 0.0)
+            if score >= 0.05:
+                print(f"Wake confidence: {score:.3f}")
+           
+
+            if score >= WAKE_THRESHOLD:
+                print("\nJARVIS: Wake word detected, sir.")
+                wake_model.reset()
+                return True
+
+    return False
+
+
+# ==========================================
+# COMMAND LISTENER
+# ==========================================
+
+def listen_for_command():
+
+    print("JARVIS: Listening for your command, sir.")
+
+    chunk_size = int(CHUNK_DURATION * SAMPLE_RATE)
+    silence_chunks = int(SILENCE_LIMIT / CHUNK_DURATION)
+    max_chunks = int(MAX_RECORD_SECONDS / CHUNK_DURATION)
+
+    audio_chunks = []
+    silence_count = 0
+    speech_started = False
+
+    with sd.InputStream(
+        samplerate=SAMPLE_RATE,
+        channels=1,
+        dtype="float32",
+        device=MIC_DEVICE,
+        blocksize=chunk_size
+    ) as stream:
+
+        for _ in range(max_chunks):
+
+            audio, overflowed = stream.read(chunk_size)
+            audio = audio.flatten()
+
+            audio_chunks.append(audio)
+
+            volume = np.sqrt(np.mean(audio ** 2))
+            print("Mic volume:", round(float(volume), 4))
+            print("Speech started:", speech_started)
+
+            if volume > 0.015:
+                speech_started = True
+                silence_count = 0
+            elif speech_started:
+                silence_count += 1
+
+            if speech_started and silence_count >= silence_chunks:
+                break
+
+    if not speech_started:
+        print("JARVIS: I didn't hear a command, sir.")
+        return ""
+
+    recorded_audio = np.concatenate(audio_chunks)
+    import soundfile as sf
+    sf.write("last_recording.wav", recorded_audio, SAMPLE_RATE)
+    print("JARVIS: Audio saved for testing.")
+
+    print("JARVIS: Understanding...")
+
+    segments, info = whisper.transcribe(
+    recorded_audio,
+    language=None,
+    beam_size=3,
+    best_of=3,
+    temperature=0.0,
+    vad_filter=True,
+    condition_on_previous_text=False,
+    initial_prompt=(
+    "Conversational speech from Chennai, India. "
+    "The speaker uses colloquial Tamil mixed with Indian English. "
+    "Preserve English words, technical terms and application names "
+    "as spoken. Transcribe Tamil in Tamil script. "
+    "Do not translate or paraphrase the speech."
+)
+)
+    
+
+    segments = list(segments)
+
+    user_text = " ".join(
+        segment.text.strip()
+        for segment in segments
+    ).strip()
+
+    print("Detected language:", info.language)
+    print("Recognized:", user_text)
+
+    return user_text
+
+
+
+# ==========================================
+# AI RESPONSE
+# ==========================================
+
+
+
+
+def needs_internet_search(user_text):
+    """Return True when the question is likely to need up-to-date information."""
+    text = user_text.lower()
+
+    search_triggers = [
+        "search the internet", "search online", "google", "look online",
+        "find online", "on the internet", "from the internet",
+        "latest", "current", "currently", "right now", "today", "tonight",
+        "yesterday", "tomorrow", "this week", "this month", "recent",
+        "breaking", "news", "weather", "forecast", "temperature",
+        "stock price", "share price", "market price", "crypto price",
+        "exchange rate", "currency rate", "petrol price", "gold rate",
+        "live score", "score today", "traffic", "flight status",
+        "train status", "opening hours", "who is the", "who's the",
+        "president of", "prime minister of", "latest version",
+        "release date", "available now", "price today"
+    ]
+
+    return any(phrase in text for phrase in search_triggers)
+
+
+
+def ask_jarvis(user_text):
+    def search_internet(query):
+        try:    
+            from ddgs import DDGS
+
+            results = list(DDGS().text(query, max_results=4))
+
+            if not results:
+                return "No useful search results found."
+
+            search_context = []
+
+            for item in results:
+                search_context.append(
+                    f"Title: {item.get('title', '')}\n"
+                    f"Summary: {item.get('body', '')}\n"
+                    f"URL: {item.get('href', '')}"
+                )
+
+            return "\n\n".join(search_context)
+
+        except Exception as e:
+            print("Internet search error:", e)
+            return "Internet search is currently unavailable."
+
+
+    # Detect questions that need current internet information
+    search_keywords = [
+        "latest", "current", "today", "now",
+        "recent", "news", "weather", "price",
+        "stock", "market", "cricket score",
+        "live", "2026", "updates", "breaking",
+        "who is the current", "what happened"
+    ]
+
+    needs_search = any(
+        keyword in user_text.lower()
+        for keyword in search_keywords
+    )
+
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "You are JARVIS, a personal AI assistant. "
+                "STRICT LANGUAGE RULES:\n"
+                "1. If the user speaks English, reply ONLY in English.\n"
+                "2. If the user speaks Tanglish, reply ONLY in Chennai-style Tanglish using English letters.\n"
+                "3. If the user speaks Tamil, reply ONLY in Tamil script.\n"
+                "4. NEVER mix scripts or use Kannada, Hindi, or other languages.\n"
+                "Keep answers strictly 1 or 2 short sentences. "
+                "When internet search results are provided, use them "
+                "as the source for current information. Do not invent "
+                "facts. If results are insufficient, say so. "
+                "Include a relevant source URL when possible."
+            ),
+        }
+    ]
+
+    if needs_search:
+        print("\nJARVIS: Searching the internet, sir.")
+
+        search_results = search_internet(user_text)
+
+        messages.append({
+            "role": "user",
+            "content": (
+                f"User question: {user_text}\n\n"
+                f"Internet search results:\n{search_results}\n\n"
+                "Answer the user's question using these results."
+            )
+        })
+
+    else:
+        messages.append({
+            "role": "user",
+            "content": user_text
+        })
+
+    response = ollama.chat(
+        model=OLLAMA_MODEL,
+        messages=messages,
+        options={
+            "num_predict": 100,
+            "temperature": 0.2,
+            "top_p": 0.85,
+            "repeat_penalty": 1.15,
+            "num_thread": 6,
+        },
+    )
+
+    return response.message.content
+
+
+
+
+# ==========================================
+# MAIN PROGRAM
+# ==========================================
+
+speak("Hello sir. JARVIS voice control is ready.")
+
+print("\n================================")
+print("JARVIS SYSTEM READY")
+print("Ctrl + Shift + J : ON / OFF")
+print("X : Interrupt speech")
+print("================================")
+
+try:
+
+    while not shutdown.is_set():
+
+        # Wait while JARVIS is switched OFF
+        if not jarvis_active.is_set():
+            time.sleep(0.1)
+            continue
+
+        # Wait for wake phrase
+        activated = wait_for_wake_word()
+
+        if not activated:
+            continue
+
+        # Capture the user's command
+        user_input = listen_for_command()
+
+        if not user_input:
+            speak("Sorry sir, I did not catch that.")
+            continue
+
+        print("\nYOU:", user_input)
+
+        if user_input.lower() in [
+            "exit",
+            "quit",
+            "shutdown",
+            "stop"
+        ]:
+            speak("Goodbye sir.")
+            jarvis_active.clear()
+            continue
+
+        # Get AI response
+        try:
+            reply = ask_jarvis(user_input)
+            speak(reply)
+
+        except Exception as error:
+            print("AI error:", error)
+            speak("I encountered an error, sir.")
+
+        # Return to standby automatically
+
+except KeyboardInterrupt:
+    print("\nJARVIS: Shutting down, sir.")
+
+finally:
+    shutdown.set()
+    jarvis_active.clear()
+    keyboard_listener.stop()
+    print("JARVIS: System offline.")
