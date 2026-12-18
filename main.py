@@ -47,6 +47,7 @@ WAKE_THRESHOLD = 0.09
 
 stop_speech = threading.Event()
 jarvis_active = threading.Event()
+text_mode_active = threading.Event()
 shutdown = threading.Event()
 
 
@@ -171,15 +172,28 @@ def find_windows_app(app_name):
 def on_activate():
     if jarvis_active.is_set():
         jarvis_active.clear()
-        print("\nJARVIS: Going inactive, sir.")
+        print("\nJARVIS: Voice mode switched OFF.")
     else:
+        text_mode_active.clear()
         jarvis_active.set()
-        print("\nJARVIS: Standby activated. Say Hey Jarvis, sir.")
+        print("\nJARVIS: Voice mode ON. Say Hey Jarvis, sir.")
+
+
+def on_text_mode_activate():
+    text_mode_active.set()
+    jarvis_active.clear()
+    print("\nJARVIS: Text mode ON. Type your command and press Enter.")
+    print("Type 'back' to leave text mode.")
 
 
 hotkey = keyboard.HotKey(
     keyboard.HotKey.parse("<ctrl>+<shift>+j"),
     on_activate
+)
+
+text_hotkey = keyboard.HotKey(
+    keyboard.HotKey.parse("<ctrl>+<shift>+t"),
+    on_text_mode_activate
 )
 
 
@@ -191,11 +205,15 @@ def on_press(key):
     except AttributeError:
         pass
 
-    hotkey.press(keyboard_listener.canonical(key))
+    canonical_key = keyboard_listener.canonical(key)
+    hotkey.press(canonical_key)
+    text_hotkey.press(canonical_key)
 
 
 def on_release(key):
-    hotkey.release(keyboard_listener.canonical(key))
+    canonical_key = keyboard_listener.canonical(key)
+    hotkey.release(canonical_key)
+    text_hotkey.release(canonical_key)
 
 
 keyboard_listener = keyboard.Listener(
@@ -569,11 +587,12 @@ def ask_jarvis(user_text):
 # MAIN PROGRAM
 # ==========================================
 
-speak("Hello sir. JARVIS voice control is ready.")
+speak("Hello sir. JARVIS is ready.")
 
 print("\n================================")
 print("JARVIS SYSTEM READY")
-print("Ctrl + Shift + J : ON / OFF")
+print("Ctrl + Shift + J : Voice mode ON / OFF")
+print("Ctrl + Shift + T : Text mode ON")
 print("X : Interrupt speech")
 print("================================")
 
@@ -581,18 +600,59 @@ try:
 
     while not shutdown.is_set():
 
-        # Wait while JARVIS is switched OFF
+        # TEXT MODE: accept commands directly from Windows CMD.
+        if text_mode_active.is_set():
+            try:
+                user_input = input("\nYOU (TEXT): ").strip()
+            except EOFError:
+                text_mode_active.clear()
+                continue
+
+            if not user_input:
+                continue
+
+            if user_input.lower() in ["back", "voice", "voice mode"]:
+                text_mode_active.clear()
+                print("JARVIS: Leaving text mode.")
+                continue
+
+            print("\nYOU:", user_input)
+
+            if user_input.lower().startswith("open "):
+                app_name = user_input[5:].strip()
+                app_path = find_windows_app(app_name)
+
+                if app_path:
+                    os.startfile(app_path)
+                    speak(f"Opening {app_name}, sir.")
+                else:
+                    speak(f"I couldn't find {app_name}, sir.")
+                continue
+
+            if user_input.lower() in ["exit", "quit", "shutdown", "stop"]:
+                text_mode_active.clear()
+                speak("Text mode deactivated, sir.")
+                continue
+
+            try:
+                reply = ask_jarvis(user_input)
+                speak(reply)
+            except Exception as error:
+                print("AI error:", error)
+                speak("I encountered an error, sir.")
+
+            continue
+
+        # VOICE MODE: wait until voice control is enabled.
         if not jarvis_active.is_set():
             time.sleep(0.1)
             continue
 
-        # Wait for wake phrase
         activated = wait_for_wake_word()
 
         if not activated:
             continue
 
-        # Capture the user's command
         user_input = listen_for_command()
 
         if not user_input:
@@ -610,30 +670,19 @@ try:
                 speak(f"Opening {app_name}, sir.")
             else:
                 speak(f"I couldn't find {app_name} in the Start Menu, sir.")
-
             continue
-        
 
-        if user_input.lower() in [
-            "exit",
-            "quit",
-            "shutdown",
-            "stop"
-        ]:
+        if user_input.lower() in ["exit", "quit", "shutdown", "stop"]:
             speak("Goodbye sir.")
             jarvis_active.clear()
             continue
 
-        # Get AI response
         try:
             reply = ask_jarvis(user_input)
             speak(reply)
-
         except Exception as error:
             print("AI error:", error)
             speak("I encountered an error, sir.")
-
-        # Return to standby automatically
 
 except KeyboardInterrupt:
     print("\nJARVIS: Shutting down, sir.")
